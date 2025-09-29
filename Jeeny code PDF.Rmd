@@ -1,0 +1,404 @@
+---
+title: "jeeny_case_study_analysis"
+author: "Hasanhejleh"
+date: "2025-05-31"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    latex_engine: xelatex
+    fig_caption: true
+    highlight: tango
+---
+
+# 1. Load Required Libraries
+
+```{r}
+
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+#install.packages("tidyverse")
+#install.packages("skimr")
+#install.packages("janitor")
+#install.packages("dplyr")
+#install.packages("ggplot2")
+#install.packages("scales")
+#install.packages("gridExtra")
+#install.packages("tinytex")
+#install.packages("xfun")
+
+library(tidyverse)
+library(skimr)
+library(janitor)
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(gridExtra)
+library(tinytex)
+library(xfun)
+```
+
+# 2. Load and Inspect Data
+
+```{r}
+path <- "C:/Users/ASROCK/OneDrive/Desktop/Jeeny Case Study/Unclean Data/"
+
+demand <- read_csv(paste0(path, "demand_data - Sheet1.csv"))
+supply <- read_csv(paste0(path, "supply_data - Sheet1.csv"))
+```
+
+## Glimpse and Summary
+
+```{r}
+glimpse(demand)
+summary(demand)
+
+glimpse(supply)
+summary(supply)
+```
+
+# 3. Data Cleaning and Transformation
+## Convert Dates and Extract Time Info
+```{r}
+demand$Date <- lubridate::mdy_hms(demand$Date)
+supply$Date <- lubridate::mdy_hms(supply$Date)
+
+demand <- demand %>%
+  mutate(hour = hour(Date), weekday = wday(Date, label = TRUE))
+
+supply <- supply %>%
+  mutate(hour = hour(Date), weekday = wday(Date, label = TRUE))
+```
+
+## Remove Duplicates
+
+```{r}
+demand <- demand %>% distinct(Date, .keep_all = TRUE)
+supply <- supply %>% distinct(Date, .keep_all = TRUE)
+```
+
+## Check for Missing Values
+
+```{r}
+colSums(is.na(demand))
+colSums(is.na(supply))
+```
+
+# 4. Define Metrics & Analyze Undersupply
+
+```{r}
+demand <- demand %>%
+  mutate(
+    unfulfilled_rate = `Unfulfilled Requests` / RidesRequests,
+    fulfillment_rate = `RidesBoarded-Detailed` / RidesRequests,
+    undersupplied = if_else(RidesRequests > 10 & fulfillment_rate < 0.7, TRUE, FALSE),
+    week = isoweek(Date)
+  )
+demand %>% count(undersupplied)
+```
+
+## Merge Demand and Supply
+
+```{r}
+demand_supply <- demand %>%
+  left_join(supply, by = c("Date", "hour", "weekday")) %>%
+  mutate(
+    demand_supply_ratio = RidesRequests / `Active Drivers`,
+    undersupplied = if_else(
+      RidesRequests > 20 & 
+      (demand_supply_ratio > 1.5 | fulfillment_rate < 0.6), 
+      TRUE, FALSE
+    ),
+    supply_gap_severity = case_when(
+      demand_supply_ratio > 2.0 | fulfillment_rate < 0.5 ~ "Critical",
+      demand_supply_ratio > 1.5 | fulfillment_rate < 0.6 ~ "High",
+      demand_supply_ratio > 1.2 ~ "Moderate",
+      TRUE ~ "Balanced"
+    )
+  )
+```
+
+
+## Additional Operational Metrics (Problem 2)
+
+```{r}
+
+## Calculate required additional online hours for undersupplied periods
+undersupplied_hours <- demand_supply %>%
+  filter(undersupplied) %>%
+  mutate(
+    additional_hours_needed = `Unfulfilled Requests` / RidesperOnlineHour
+  )
+
+# Summary stats
+undersupplied_summary <- undersupplied_hours %>%
+  group_by(weekday, hour) %>%
+  summarise(
+    additional_hours_needed = round(mean(additional_hours_needed, na.rm = TRUE), 1),
+    missed_rides = round(mean(`Unfulfilled Requests`, na.rm = TRUE)),
+    .groups = 'drop'
+  )
+
+print(undersupplied_hours)
+print(undersupplied_summary)
+
+```
+
+# 5. Visualizations
+## a. Scatter Plot: Demand-Supply Ratio vs Fulfillment Rate
+
+```{r}
+ggplot(demand_supply, aes(x = demand_supply_ratio, y = fulfillment_rate)) +
+  geom_point(aes(color = undersupplied), alpha = 0.6) +
+  geom_vline(xintercept = 1.2, linetype = "dashed", color = "red") +
+  geom_hline(yintercept = 0.7, linetype = "dashed", color = "red") +
+  labs(
+    title = "Undersupplied Hours Detection",
+    x = "Demand/Supply Ratio (Requests per Driver)",
+    y = "Fulfillment Rate"
+  ) +
+  scale_color_manual(values = c("TRUE" = "red", "FALSE" = "darkgreen"))
+```
+
+## b. 24-Hour Demand vs Supply Curve
+
+```{r}
+hourly_avg <- demand_supply %>%
+  group_by(hour) %>%
+  summarise(
+    avg_demand = mean(RidesRequests),
+    avg_supply = mean(`Active Drivers`),
+    undersupply_rate = mean(undersupplied)
+  )
+
+y_max <- max(hourly_avg$avg_demand) * 1.1
+
+ggplot(hourly_avg, aes(x = hour)) +
+  geom_line(aes(y = avg_demand, color = "Demand"), linewidth = 1.2) +
+  geom_line(aes(y = avg_supply, color = "Supply"), linewidth = 1.2) +
+  geom_ribbon(aes(ymin = avg_supply, ymax = avg_demand, 
+                  fill = ifelse(avg_demand > avg_supply, "Undersupply", "Oversupply")), 
+              alpha = 0.3) +
+  annotate("rect", xmin = 2, xmax = 8, ymin = 0, ymax = y_max, fill = "red", alpha = 0.1) +
+  annotate("rect", xmin = 18, xmax = 23, ymin = 0, ymax = y_max, fill = "blue", alpha = 0.1) +
+  annotate("text", x = 5, y = y_max * 0.9, label = "Early Morning Gap (2AM-8AM)", color = "red") +
+  annotate("text", x = 20.5, y = y_max * 0.9, label = "Evening Rush (6PM-11PM)", color = "blue") +
+  scale_color_manual(values = c("Demand" = "#E41A1C", "Supply" = "#377EB8")) +
+  scale_fill_manual(values = c("Undersupply" = "red", "Oversupply" = "green")) +
+  labs(title = "24-Hour Demand vs Supply Patterns",
+       subtitle = "Red shaded areas highlight critical undersupply periods",
+       y = "Average Volume", x = "Hour of Day") +
+  scale_x_continuous(breaks = seq(0, 23, by = 3)) +
+  scale_y_continuous(limits = c(0, y_max)) +
+  theme_minimal(base_size = 12)
+```
+
+## c. Weekly Undersupply Heatmap
+
+```{r}
+p2 <- demand_supply %>%
+  mutate(weekday = factor(weekday, levels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"), ordered = TRUE)) %>%
+  group_by(weekday, hour) %>%
+  summarise(undersupply_rate = mean(undersupplied, na.rm = TRUE)) %>%
+  ggplot(aes(x = hour, y = weekday, fill = undersupply_rate)) +
+  geom_tile(color = "white", linewidth = 0.3, alpha = 0.9) +
+  scale_fill_gradientn(
+    colors = c("#f7fbff", "#4292c6", "#08306b"),
+    labels = scales::percent,
+    name = "Undersupply %",
+    limits = c(0, 1),
+    breaks = seq(0, 1, 0.2)
+  ) +
+  labs(
+    title = "Weekly Driver Shortage Patterns",
+    subtitle = "Percentage of time when demand exceeded supply",
+    x = "Hour of Day", y = ""
+  ) +
+  scale_x_continuous(breaks = seq(0, 23, by = 3)) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+p2
+```
+
+## d. Fulfillment Seasonality by Week
+
+```{r}
+p3 <- demand_supply %>%
+  group_by(week) %>%
+  summarise(fulfillment = mean(fulfillment_rate, na.rm = TRUE)) %>%
+  ggplot(aes(x = week, y = fulfillment)) +
+  geom_line(color = "#E41A1C", linewidth = 1.5) +
+  geom_point(size = 3, color = "#E41A1C") +
+  geom_hline(yintercept = 0.7, linetype = "dashed", color = "darkred") +
+  scale_y_continuous(limits = c(0, 1), labels = percent_format(accuracy = 1)) +
+  labs(
+    title = "Weekly Fulfillment Rate Trends",
+    subtitle = "Dashed line shows 70% target fulfillment threshold",
+    x = "Week Number",
+    caption = "Critical drops observed in Weeks 9-12"
+  ) +
+  theme_minimal()
+p3
+```
+
+# 6. Distribution Analysis
+
+```{r}
+dist_plots <- list(
+  ggplot(demand_supply, aes(x = RidesRequests)) + 
+    geom_histogram(bins = 30, fill = "skyblue", color = "white") +
+    labs(title = "Demand Distribution"),
+  
+  ggplot(demand_supply, aes(x = `Active Drivers`)) + 
+    geom_histogram(bins = 30, fill = "salmon", color = "white") +
+    labs(title = "Supply Distribution"),
+  
+  ggplot(demand_supply, aes(x = demand_supply_ratio)) + 
+    geom_histogram(bins = 30, fill = "purple", color = "white") +
+    geom_vline(xintercept = 1.5, color = "red", linetype = "dashed", linewidth = 1) +
+    geom_text(aes(x = 1.5, y = Inf, label = "Severe Undersupply Threshold (1.5)"), 
+              color = "red", vjust = 1.5, hjust = -0.10 , size = 3) +
+    labs(title = "Demand-Supply Ratio Distribution"),
+  
+  ggplot(demand_supply, aes(x = fulfillment_rate)) + 
+    geom_histogram(bins = 30, fill = "darkgreen", color = "white") +
+    geom_vline(xintercept = 0.7, color = "red", linetype = "dashed") +
+    labs(title = "Fulfillment Rate Distribution")
+)
+
+gridExtra::grid.arrange(grobs = dist_plots, ncol = 2)
+```
+
+# PROBLEM 2 SOLUTION: ONLINE HOURS FOR 65% FF RATE
+
+```{r}
+undersupplied_hours <- demand_supply %>%
+  # Convert weekday to ordered factor first
+  mutate(weekday = factor(weekday, 
+                          levels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+                          ordered = TRUE)) %>%
+  filter(undersupplied) %>%
+  mutate(
+    additional_hours_needed = `Unfulfilled Requests` / RidesperOnlineHour
+  )
+
+# Summary stats with formatted output
+undersupplied_summary <- undersupplied_hours %>%
+  group_by(weekday, hour) %>%
+  summarise(
+    additional_hours_needed = round(mean(additional_hours_needed, na.rm = TRUE), 1),
+    missed_rides = round(mean(`Unfulfilled Requests`, na.rm = TRUE)),
+    .groups = 'drop'
+  ) %>%
+  arrange(weekday, hour)  # Sort by weekday (Mon-Sun) then hour
+
+print(undersupplied_summary, n = 168)
+
+peak_analysis <- demand_supply %>%
+  filter(hour %in% c(2:8, 18:23)) %>%  # Focus on critical periods
+  group_by(hour) %>%
+  summarise(
+    avg_demand = mean(RidesRequests, na.rm = TRUE),
+    avg_boarded = mean(`RidesBoarded-Detailed`, na.rm = TRUE),
+    current_ff = mean(fulfillment_rate, na.rm = TRUE),
+    avg_online_hours = mean(OnlineHours, na.rm = TRUE),
+    rides_per_hour = avg_boarded / avg_online_hours,
+    unfulfilled_rides = mean(RidesRequests - `RidesBoarded-Detailed`, na.rm = TRUE)
+  ) %>%
+  mutate(
+    target_boarded = avg_demand * 0.65,
+    additional_rides_needed = pmax(0, target_boarded - avg_boarded),
+    additional_hours_needed = additional_rides_needed / rides_per_hour
+  )
+
+ggplot(peak_analysis, 
+       aes(x = reorder(factor(hour), additional_hours_needed), 
+           y = additional_hours_needed)) +
+  geom_col(fill = "#4292c6", width = 0.7) +
+  geom_text(aes(label = sprintf("%.1f h", additional_hours_needed)),
+            hjust = -0.1, color = "black", size = 3.5) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Additional Driver-Hours Needed to Reach 65% Fulfillment Rate",
+       subtitle = "Peak Hours: 2AM-8AM and 6PM-11PM",
+       x = "Hour of Day",
+       y = "Additional Online Hours Required",
+       caption = "Calculated based on current rides per hour efficiency") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 11)
+  )
+```
+
+# PROBLEM 3: Week 15 Projection / Future Prediction
+
+## Step 1: Calculate Week 14 baseline metrics
+
+```{r}
+week14 <- demand_supply %>% 
+  filter(week == 14) %>%
+  summarise(
+    avg_price_checks = mean(TotalPriceChecks),
+    avg_requests = mean(RidesRequests),
+    avg_boarded = mean(`RidesBoarded-Detailed`),
+    avg_online_hours = mean(OnlineHours),
+    rides_per_hour = avg_boarded / avg_online_hours
+  )
+```
+
+## Step 2: Model Week 15 changes
+
+```{r}
+week15_projected <- week14 %>%
+  mutate(
+    # Demand-side: 50% more price checks → Assume conversion rate stays constant
+    projected_requests = avg_requests * (1 + 0.5),  # Direct 1:1 mapping
+    
+    # Supply-side: 15% more online hours
+    projected_online_hours = avg_online_hours * 1.15,
+    
+    # Projected boarded rides (capped at requests)
+    projected_boarded = pmin(
+      projected_requests,  # Cannot exceed requests
+      projected_online_hours * rides_per_hour  # Supply limit
+    ),
+    
+    fulfillment_rate = projected_boarded / projected_requests
+  )
+
+```
+## Results
+
+```{r}
+cat(sprintf(
+  "Week 15 Projection:\n- Price Checks: %.0f → %.0f (+50%%)\n- Boarded Rides: %.0f → %.0f (+%.1f%%)\n- Fulfillment Rate: %.1f%% → %.1f%%",
+  week14$avg_price_checks,
+  week14$avg_price_checks * 1.5,
+  week14$avg_boarded,
+  week15_projected$projected_boarded,
+  (week15_projected$projected_boarded / week14$avg_boarded - 1) * 100,
+  week14$avg_boarded / week14$avg_requests * 100,
+  week15_projected$fulfillment_rate * 100
+))
+```
+
+
+## Visualization
+
+```{r}
+ggplot(week15_projected) +
+  geom_segment(aes(x = "Week 14", xend = "Week 15", 
+                   y = avg_boarded, yend = projected_boarded),
+               arrow = arrow(length = unit(0.2, "cm")), color = "#377EB8") +
+  geom_text(aes(x = "Week 15", y = projected_boarded,
+                label = paste0("+", round((projected_boarded/week14$avg_boarded-1)*100, 1), "%")),
+            vjust = -1) +
+  labs(title = "Week 15 Projection: 50% More Price Checks + 15% More Driver Hours",
+       y = "Boarded Rides") +
+  theme_minimal()
+```
+
+
